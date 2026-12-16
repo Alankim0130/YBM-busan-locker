@@ -1873,7 +1873,8 @@
 
   /* ---------- 네이버 예약 (강사 상담 현황 · 예약/취소 윈도우 알림) ---------- */
   // api/naver-booking 이 6개 강사 상담의 60일치 칸(시각·예약수·정원)을 돌려준다.
-  // 2분마다 다시 읽어 직전 값과 비교 → 늘면 바로 '예약', 줄면 몇 분 지켜봐서 그대로일 때 '취소' 알림(아래 nbCompare).
+  // 2분마다 다시 읽어 직전 값과 비교 → 실제 예약 수(업체 취소 뒤에도 네이버가 세는 예약은 뺀 수)를 구해
+  // 늘면 바로 '예약', 줄면 몇 분 지켜봐서 그대로일 때 '취소' 알림(아래 nbCompare).
   // 직전 값은 이 PC 브라우저(localStorage)에 저장 → 새로고침·재접속 사이 변동도 잡힌다.
   // 처음 보는 칸은 기준선으로만 저장(알림 없음). 강사별로 조회 실패 시 그 강사는 비교하지 않는다.
   var NB_POLL_MS = 120000, NB_SNAP = "nb_snap_v1", NB_EVTS = "nb_events_v1";
@@ -1916,79 +1917,140 @@
       if (!$("nbPane").hidden) $("nbLead").textContent = "불러오기 실패: " + (e.message || e) + " · 2분 뒤 다시 시도";
     });
   }
-  // 오늘 칸만 알린다 (윈도우 프로그램 Booking.Diff 와 같은 규칙)
-  //  - 예약 수가 늘면, 또는 목록에 없던 칸이 예약된 채 나타나면 → 바로 '예약'
-  //  - 예약 수가 줄거나 예약 있던 칸이 목록에서 사라지면 → 바로 알리지 않고 '취소 확인 중'
-  //    hold 분 넘게 계속 그대로일 때만 '취소' (네이버가 강사 일정을 고치는 동안 등 잠깐 0으로 보였다 돌아오는 때가 있다)
+  // 네이버 숫자 → 실제 예약 수 (윈도우 프로그램 Booking.Diff 와 같은 규칙)
+  //  네이버는 업체(파트너센터)에서 예약을 취소하면 예약 수(bookingCount)는 그대로 두고 정원(stock)만 1 늘리기도 한다.
+  //  그 예약 수를 그대로 세면 이미 취소된 예약이 계속 '예약'으로 보인다(2026-12-16 벨라토익).
+  //  그래서 칸마다 '실제 예약'과 '취소됐는데 네이버가 아직 세는 예약(유령)'을 따로 센다.
+  //   - 처음 보는 칸: 상담 정원은 1이라, 정원이 1을 넘는 만큼은 유령으로 본다
+  //   - 예약 수가 늘면 → 새 예약
+  //   - 예약이 있는 칸의 정원이 늘면 → 그만큼 취소 (예약 수가 함께 줄었으면 한 건으로 본다)
+  //   - 예약 수가 줄면 → 실제 예약부터 취소, 실제 예약이 없으면 유령이 지워진 것(알림 없음)
+  // 오늘 칸만 알린다
+  //  - 실제 예약이 늘면 → 바로 '예약'
+  //  - 줄어드는 변화(예약 수 감소 · 예약 있는 칸의 정원 증가 · 예약 있던 칸이 목록에서 사라짐)는 바로 반영하지 않고 지켜본다
+  //    hold 분 넘게 계속 그대로일 때만 반영하고, 실제 예약이 줄었으면 '취소' (그동안 화면에는 '취소 확인 중')
+  //    (네이버가 강사 일정을 고치는 동안 등 잠깐 이상한 값을 줬다가 돌아오는 때가 있다)
   //  - 한 강사의 오늘 예약 2건 이상이 한꺼번에 전부 0이 되거나 오늘 칸이 통째로 사라지면 → wipeHold 분 기다린다
+  //  - 오늘이 아닌 칸은 알리지 않고, 줄어드는 변화의 기록만 wipeHold 분 늦게 반영한다(화면에는 바로)
   //  - 시작 guard 분 안쪽 칸이 사라지면 → 네이버가 먼저 닫은 것 · 알리지 않고 마지막 예약 수를 화면에 그대로 둔다
   //  - 조회 실패한 강사 → 직전 기록(확인 중 포함)을 그대로 넘긴다
   //  - 직전 확인이 gap 분보다 오래전이면(꺼져 있다 켜짐) 확인 중이던 것도 지금부터 다시 센다
-  // 기록(localStorage NB_SNAP): "강사|시각" → 예약 수, "~강사|시각" → 줄어든 것을 처음 본 시각(분), "@at" → 마지막 확인 시각(분)
-  //   (예전 형식 "?강사|시각" → 예약 수 도 읽는다)
+  // 기록(localStorage NB_SNAP): "강사|시각" → 실제 예약 수, "^강사|시각" → 네이버 정원, "!강사|시각" → 유령 수(있을 때만),
+  //   "~강사|시각" → 줄어든 것을 처음 본 시각(분), "@at" → 마지막 확인 시각(분)
+  //   예전 기록("강사|시각" → 네이버 예약 수, "^" 없음 · "?강사|시각")은 지금 정원으로 유령을 추정해 조용히 맞춘다
   var NB_RULE = { hold: 4, wipeHold: 20, guard: 60, gap: 10 };
+  function nbGhost(b, s) { return Math.min(b, Math.max(0, s - 1)); }
+  // 확정 상태(실제 a · 유령 p · 정원 s)에서 네이버 값(b2, s2)으로 넘어갈 때 — 늘어난 예약 수와 줄어든 정원은 먼저 반영해 둔다(d, u ≥ 0)
+  function nbSettle(a, p, s, b2, s2) {
+    var d = a + p - b2, u = s2 - s;
+    var h = Math.min(d, u, a);              // 예약 수 감소 + 정원 증가 = 취소 한 건
+    var c = Math.min(u - h, a - h);         // 남은 정원 증가 = 업체 취소(예약 수는 그대로 → 유령)
+    var r = Math.min(d - h, a - h - c);     // 남은 예약 수 감소 = 실제 예약 취소, 넘치는 만큼은 유령이 지워진 것
+    return { a: a - h - c - r, p: p + c - (d - h - r) };
+  }
   function nbCompare(prev, items, now, nowMin) {
     var R = NB_RULE, today = now.slice(0, 10);
     var soon = new Date(Date.parse(now.replace(" ", "T") + ":00Z") + R.guard * 60000).toISOString().slice(0, 16).replace("T", " ");
     var fresh = !prev || !(nowMin - prev["@at"] <= R.gap);
     var next = { "@at": nowMin }, events = [], view = {};
     function ev(name, t, booked, diff, b, s) { return { name: name, t: t, kind: booked ? "booked" : "canceled", diff: diff, b: b, s: s }; }
-    function mark(id, t, b, s, kind) { (view[id] = view[id] || {})[t] = { b: b, s: s, mark: kind }; }
-    function base(k) { var c = k.charAt(0); return c === "?" || c === "~" ? k.slice(1) : k; }
+    function base(k) { return "?~^!".indexOf(k.charAt(0)) >= 0 ? k.slice(1) : k; }
+    function keep(k, a, p, s) { next[k] = a; if (s !== undefined) next["^" + k] = s; if (p > 0) next["!" + k] = p; }
+    // 화면에 보일 값(실제 예약 수 · 실제 정원)이 네이버 값과 다르거나 표시할 것이 있으면 view 에 담는다
+    function show(id, t, a, cap, kind, sl) {
+      if (sl && !kind && a === sl.b && cap === sl.s) return;
+      (view[id] = view[id] || {})[t] = { b: a, s: cap, mark: kind };
+    }
     items.forEach(function (it) {
       var pre = it.id + "|";
       var mine = prev ? Object.keys(prev).filter(function (k) { return base(k).indexOf(pre) === 0; }) : [];
       if (!it.ok) { mine.forEach(function (k) { next[k] = prev[k]; }); return; }
-      var conf = {}, since = {};
+      var conf = {}, since = {}, stk = {}, gh = {};
       mine.forEach(function (k) {
         var c = k.charAt(0), key = base(k);
         if (c === "~") since[key] = prev[k];
+        else if (c === "^") stk[key] = prev[k];
+        else if (c === "!") gh[key] = prev[k];
         else if (c !== "?" || !(key in prev)) conf[key] = prev[k];
       });
-      var seen = mine.length > 0, present = {}, drops = [];
+      var seen = mine.length > 0, present = {}, start = {}, cur = {}, drops = [];
       it.slots.forEach(function (sl) {
-        var k = pre + sl.t, c = conf[k];
-        var live = !!prev && sl.t.slice(0, 10) === today && sl.t >= now;   // 오늘 · 아직 안 지난 칸만
+        var k = pre + sl.t;
+        var live = !!prev && sl.t.slice(0, 10) === today && sl.t >= now;   // 오늘 · 아직 안 지난 칸만 알린다
         present[k] = sl;
-        if (live && c !== undefined && sl.b < c) { drops.push({ k: k, t: sl.t, c: c, b: sl.b, s: sl.s }); return; }
-        next[k] = sl.b;
-        if (!live) return;
-        if (c === undefined) { if (seen && sl.b > 0) events.push(ev(it.name, sl.t, true, sl.b, sl.b, sl.s)); }
-        else if (sl.b > c) events.push(ev(it.name, sl.t, true, sl.b - c, sl.b, sl.s));
+        var a, p, s;
+        if (typeof conf[k] !== "number") {   // 처음 보는 칸
+          p = nbGhost(sl.b, sl.s); a = sl.b - p;
+          keep(k, a, p, sl.s); cur[k] = a;
+          show(it.id, sl.t, a, Math.max(0, sl.s - p), "", sl);
+          if (live && seen && a > 0) events.push(ev(it.name, sl.t, true, a, a, Math.max(0, sl.s - p)));
+          return;
+        }
+        if (stk[k] === undefined) { s = sl.s; p = nbGhost(conf[k], sl.s); a = conf[k] - p; }   // 예전 기록
+        else { s = stk[k]; p = gh[k] || 0; a = conf[k]; }
+        start[k] = a;
+        var inc = Math.max(0, sl.b - a - p);
+        a += inc;                        // 예약 수가 늘면 → 새 예약 (바로)
+        if (sl.s < s) s = sl.s;          // 정원이 줄면 → 바로
+        var t2 = nbSettle(a, p, s, sl.b, sl.s);
+        if (sl.b === a + p && t2.a === a) {   // 줄어드는 변화 없음 → 그대로 반영
+          var cap = Math.max(0, sl.s - p);
+          keep(k, a, p, sl.s); cur[k] = a;
+          show(it.id, sl.t, a, cap, "", sl);
+          if (live && inc > 0) events.push(ev(it.name, sl.t, true, inc, a, cap));
+          return;
+        }
+        cur[k] = t2.a;
+        var d = { k: k, t: sl.t, sl: sl, live: live, a: a, p: p, s: s, a2: t2.a, p2: t2.p, s2: sl.s };
+        if (!live) {   // 오늘이 아니거나 지난 칸 — 알리지 않는다 · 화면에는 바로
+          show(it.id, sl.t, t2.a, Math.max(0, sl.s - t2.p), "", sl);
+          if (sl.t < now) keep(k, t2.a, t2.p, sl.s);
+          else drops.push(d);
+          return;
+        }
+        if (inc > 0) events.push(ev(it.name, sl.t, true, inc, a, Math.max(0, s - p)));
+        drops.push(d);
       });
       var todayKeys = [];
       Object.keys(conf).forEach(function (k) {
         var t = k.slice(pre.length);
         if (t.slice(0, 10) !== today || t < now) return;   // 오늘 · 아직 안 지난 칸만 (나머지 사라진 칸은 기록에서 뺀다)
         todayKeys.push(k);
-        if (present[k] || !(conf[k] > 0)) return;
-        if (t <= soon) { next[k] = conf[k]; mark(it.id, t, conf[k], 0, "closed"); return; }
-        drops.push({ k: k, t: t, c: conf[k], b: 0, s: 0, gone: true });
+        if (present[k]) return;
+        var a = conf[k], p = stk[k] === undefined ? 0 : gh[k] || 0;
+        start[k] = a;
+        if (!(a > 0)) return;          // 실제 예약이 없던 칸이 사라짐 → 기록에서 뺀다
+        if (t <= soon) { keep(k, a, p, stk[k]); show(it.id, t, a, 0, "closed"); return; }
+        drops.push({ k: k, t: t, live: true, gone: true, a: a, p: p, s: stk[k], a2: 0 });
       });
       if (!drops.length) return;
       var before = 0, after = 0;
       todayKeys.forEach(function (k) {
         if (!present[k] && k.slice(pre.length) <= soon) return;
-        before += conf[k];
-        after += present[k] ? present[k].b : 0;
+        before += start[k];
+        after += present[k] ? cur[k] : 0;
       });
       var allGone = todayKeys.length > 0 && todayKeys.every(function (k) { return !present[k]; });
       var hold = allGone || (before >= 2 && after === 0) ? R.wipeHold : R.hold;
       drops.forEach(function (d) {
         var from = !fresh && since[d.k] !== undefined ? since[d.k] : nowMin;
-        if (nowMin - from >= hold) {   // 그만큼 계속 줄어든 채 → 취소
-          events.push(ev(it.name, d.t, false, d.c - d.b, d.b, d.s));
-          if (!d.gone) next[d.k] = d.b;
+        if (nowMin - from >= (d.live ? hold : R.wipeHold)) {   // 그만큼 계속 그대로 → 반영 (실제 예약이 줄었으면 '취소')
+          var cap = d.gone ? 0 : Math.max(0, d.s2 - d.p2);
+          if (d.live && d.a2 < d.a) events.push(ev(it.name, d.t, false, d.a - d.a2, d.a2, cap));
+          if (d.gone) return;
+          keep(d.k, d.a2, d.p2, d.s2);
+          if (d.live) show(it.id, d.t, d.a2, cap, "", d.sl);
           return;
         }
-        next[d.k] = d.c;
+        keep(d.k, d.a, d.p, d.s);
         next["~" + d.k] = from;
-        mark(it.id, d.t, d.c, d.s, "hold");
+        if (d.live) show(it.id, d.t, d.a, d.gone ? 0 : Math.max(0, d.s - d.p), d.a2 < d.a ? "hold" : "", d.sl);
       });
     });
     return { next: next, events: events, view: view };
   }
-  // 확인 중인 예약·곧 시작해 네이버가 닫은 예약을 화면 자료에 다시 넣는다 (카드·예약 수·아침 명단이 같은 값을 쓴다)
+  // 화면 자료를 실제 예약 수로 바꾸고, 확인 중인 예약·곧 시작해 네이버가 닫은 예약을 다시 넣는다
+  // (카드·예약 수·아침 명단이 같은 값을 쓴다)
   function nbApplyView(data, view) {
     data.items.forEach(function (it) {
       var v = view[it.id];
@@ -1997,7 +2059,7 @@
       it.slots.forEach(function (sl) { byT[sl.t] = sl; });
       Object.keys(v).forEach(function (t) {
         var o = v[t], sl = byT[t];
-        if (sl) { sl.b = o.b; sl.mark = o.mark; }
+        if (sl) { sl.b = o.b; sl.s = o.s; sl.mark = o.mark; }
         else it.slots.push({ t: t, b: o.b, s: o.s, open: false, mark: o.mark });
       });
       it.slots.sort(function (a, b) { return a.t < b.t ? -1 : a.t > b.t ? 1 : 0; });

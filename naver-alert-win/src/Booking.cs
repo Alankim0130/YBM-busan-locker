@@ -32,8 +32,8 @@ namespace YbmNaverAlert
     sealed class Slot
     {
         public string T;
-        public int B;      // 예약 수 (bookingCount)
-        public int S;      // 정원 (stock)
+        public int B;      // 예약 수 (bookingCount) — 화면용 목록(WithView)에서는 실제 예약 수
+        public int S;      // 정원 (stock) — 화면용 목록에서는 유령을 뺀 정원
         public bool Open;  // 판매일·영업일 여부
         public SlotMark Mark;  // 화면 표시용 (아래 Booking.Diff 참고)
         public Slot Copy() { return (Slot)MemberwiseClone(); }
@@ -287,31 +287,54 @@ namespace YbmNaverAlert
             return n >= 0 && n < 10000;
         }
 
-        // 취소는 한 번 보고 바로 알리지 않는다 — 네이버가 잠깐 이상한 값을 주는 때가 있다
+        // 네이버 숫자 → 실제 예약 수 (사물함 웹 nbCompare 와 같은 규칙)
+        //  네이버는 업체(파트너센터)에서 예약을 취소하면 예약 수(bookingCount)는 그대로 두고 정원(stock)만 1 늘리기도 한다.
+        //  그 예약 수를 그대로 세면 이미 취소된 예약이 계속 '예약'으로 보인다(2026-12-16 벨라토익).
+        //  그래서 칸마다 '실제 예약'과 '취소됐는데 네이버가 아직 세는 예약(유령)'을 따로 센다.
+        //   - 처음 보는 칸: 상담 정원은 1이라, 정원이 1을 넘는 만큼은 유령으로 본다
+        //   - 예약 수가 늘면 → 새 예약
+        //   - 예약이 있는 칸의 정원이 늘면 → 그만큼 취소 (예약 수가 함께 줄었으면 한 건으로 본다)
+        //   - 예약 수가 줄면 → 실제 예약부터 취소, 실제 예약이 없으면 유령이 지워진 것(알림 없음)
+        // 줄어드는 변화는 한 번 보고 바로 반영하지 않는다 — 네이버가 잠깐 이상한 값을 주는 때가 있다
         // (강사 일정을 고치는 동안 등: 예약이 0으로 보이거나 칸이 통째로 빠졌다가 돌아온다)
-        public const int HoldMinutes = 4;           // 예약 수가 줄거나 칸이 사라진 채 이만큼 계속되면 취소
-        public const int WipeHoldMinutes = 20;      // 한 강사의 오늘 예약이 한꺼번에 전부 빠지면 이만큼 기다린다
+        public const int HoldMinutes = 4;           // 줄어든 채 이만큼 계속되면 반영(실제 예약이 줄었으면 취소)
+        public const int WipeHoldMinutes = 20;      // 한 강사의 오늘 예약이 한꺼번에 전부 빠지면 이만큼 기다린다 · 오늘이 아닌 칸도 이만큼
         public const int VanishGuardMinutes = 60;   // 시작이 이만큼 안 남은 칸은 네이버가 예약이 있어도 먼저 닫는다
         public const int GapMinutes = 10;           // 직전 확인이 이보다 오래전이면(꺼져 있다 켜짐) 확인 중이던 것도 다시 센다
         const string AtKey = "@at";
         static readonly DateTime Epoch = new DateTime(2000, 1, 1);
 
-        sealed class Drop { public string K, T; public int C, B, S; public bool Gone; }
+        sealed class Drop { public string K, T; public Slot Sl; public bool Live, Gone; public int A, P, A2, P2, S2; public int? S; }
 
-        static string Base(string key) { return key.Length > 0 && (key[0] == '?' || key[0] == '~') ? key.Substring(1) : key; }
+        static string Base(string key) { return key.Length > 0 && "?~^!".IndexOf(key[0]) >= 0 ? key.Substring(1) : key; }
 
-        // 직전 기록(prev)과 비교해 변동 목록을 만들고, 다음 기록을 next 에 채운다. **오늘 칸만** 알린다. (사물함 웹 nbCompare 와 같은 규칙)
+        // 처음 보는 칸(또는 예전 기록)의 유령 추정 — 상담 정원은 1이라 1을 넘는 정원만큼
+        public static int Ghost(int b, int s) { return Math.Min(b, Math.Max(0, s - 1)); }
+
+        // 확정 상태(실제 a · 유령 p · 정원 s)에서 네이버 값(b2, s2)으로 넘어갈 때 — 늘어난 예약 수와 줄어든 정원은 먼저 반영해 둔다(d, u ≥ 0)
+        public static void Settle(int a, int p, int s, int b2, int s2, out int a2, out int p2)
+        {
+            int d = a + p - b2, u = s2 - s;
+            int h = Math.Min(d, Math.Min(u, a));    // 예약 수 감소 + 정원 증가 = 취소 한 건
+            int c = Math.Min(u - h, a - h);         // 남은 정원 증가 = 업체 취소(예약 수는 그대로 → 유령)
+            int r = Math.Min(d - h, a - h - c);     // 남은 예약 수 감소 = 실제 예약 취소, 넘치는 만큼은 유령이 지워진 것
+            a2 = a - h - c - r;
+            p2 = p + c - (d - h - r);
+        }
+
+        // 직전 기록(prev)과 비교해 변동 목록을 만들고, 다음 기록을 next 에 채운다. **오늘 칸만** 알린다.
         //   - prev == null(첫 실행): 기준선만 저장, 알림 없음
-        //   - 오늘이 아닌 칸 · 지나간 칸: 기록만 하고 알리지 않음
-        //   - 예약 수가 늘면, 또는 목록에 없던 칸이 예약된 채 나타나면: 바로 '예약'
-        //   - 예약 수가 줄거나 예약 있던 칸이 목록에서 사라지면: 바로 알리지 않고 '확인 중'
-        //     HoldMinutes 넘게 계속 그대로일 때만 '취소'
+        //   - 오늘이 아닌 칸 · 지나간 칸: 알리지 않음 (오늘이 아닌 칸의 줄어드는 변화는 기록만 WipeHoldMinutes 늦게, 화면에는 바로)
+        //   - 실제 예약이 늘면: 바로 '예약'
+        //   - 줄어드는 변화(예약 수 감소 · 예약 있는 칸의 정원 증가 · 예약 있던 칸이 목록에서 사라짐): 바로 반영하지 않고 '확인 중'
+        //     HoldMinutes 넘게 계속 그대로일 때만 반영, 실제 예약이 줄었으면 '취소'
         //     한 강사의 오늘 예약 2건 이상이 한꺼번에 전부 0이 되거나 오늘 칸이 통째로 사라지면 WipeHoldMinutes 기다린다
         //   - 시작 VanishGuardMinutes 안쪽 칸이 사라지면: 네이버가 먼저 닫은 것 · 알리지 않고 마지막 예약 수 유지
         //   - 조회 실패한 강사: 직전 기록(확인 중 포함)을 그대로 넘기고 비교하지 않음
-        // 기록: "강사|시각" → 예약 수, "~강사|시각" → 줄어든 것을 처음 본 시각(분), "@at" → 마지막 확인 시각(분)
-        //       (예전 형식 "?강사|시각" → 예약 수 도 읽는다)
-        // view 에는 화면에 다시 넣을 칸(확인 중 · 네이버가 먼저 닫은 칸)을 강사별로 담는다 → WithView
+        // 기록: "강사|시각" → 실제 예약 수, "^강사|시각" → 네이버 정원, "!강사|시각" → 유령 수(있을 때만),
+        //       "~강사|시각" → 줄어든 것을 처음 본 시각(분), "@at" → 마지막 확인 시각(분)
+        //       예전 기록("강사|시각" → 네이버 예약 수, "^" 없음 · "?강사|시각")은 지금 정원으로 유령을 추정해 조용히 맞춘다
+        // view 에는 화면에 보일 값이 네이버 값과 다른 칸(실제 예약 수 · 실제 정원 · 확인 중 · 네이버가 먼저 닫은 칸)을 강사별로 담는다 → WithView
         public static List<Change> Diff(Dictionary<string, int> prev, IList<ItemResult> results, string nowKst, Dictionary<string, int> next, DateTime detectedAt, Dictionary<string, List<Slot>> view)
         {
             var changes = new List<Change>();
@@ -336,29 +359,66 @@ namespace YbmNaverAlert
                     continue;
                 }
 
-                var conf = new Dictionary<string, int>();    // 직전에 확정된 예약 수
+                var conf = new Dictionary<string, int>();    // 직전에 확정된 실제 예약 수 (예전 기록은 네이버 예약 수)
                 var since = new Dictionary<string, int>();   // 확인 중이면 처음 줄어든 시각(분)
+                var stk = new Dictionary<string, int>();     // 직전에 확정된 네이버 정원
+                var gh = new Dictionary<string, int>();      // 유령 수
                 foreach (var key in mine)
                 {
                     string k = Base(key);
-                    if (key[0] == '~') since[k] = prev[key];
-                    else if (key[0] != '?' || !prev.ContainsKey(k)) conf[k] = prev[key];
+                    char c = key[0];
+                    if (c == '~') since[k] = prev[key];
+                    else if (c == '^') stk[k] = prev[key];
+                    else if (c == '!') gh[k] = prev[key];
+                    else if (c != '?' || !prev.ContainsKey(k)) conf[k] = prev[key];
                 }
                 bool seen = mine.Count > 0;
                 var present = new Dictionary<string, Slot>();
+                var start = new Dictionary<string, int>();   // 이번 확인 전 실제 예약 수
+                var cur = new Dictionary<string, int>();     // 이번 값대로면 실제 예약 수
                 var drops = new List<Drop>();
-                foreach (var s in r.Slots)
+                foreach (var sl in r.Slots)
                 {
-                    string k = pre + s.T;
-                    int c;
-                    bool known = conf.TryGetValue(k, out c);
-                    bool live = prev != null && s.T.StartsWith(today, StringComparison.Ordinal) && string.CompareOrdinal(s.T, nowKst) >= 0;   // 오늘 · 아직 안 지난 칸만
-                    present[k] = s;
-                    if (live && known && s.B < c) { drops.Add(new Drop { K = k, T = s.T, C = c, B = s.B, S = s.S }); continue; }
-                    next[k] = s.B;
-                    if (!live) continue;
-                    if (!known) { if (seen && s.B > 0) changes.Add(MakeChange(r.Item, s.T, true, s.B, s.B, s.S, detectedAt)); }
-                    else if (s.B > c) changes.Add(MakeChange(r.Item, s.T, true, s.B - c, s.B, s.S, detectedAt));
+                    string k = pre + sl.T;
+                    bool live = prev != null && sl.T.StartsWith(today, StringComparison.Ordinal) && string.CompareOrdinal(sl.T, nowKst) >= 0;   // 오늘 · 아직 안 지난 칸만 알린다
+                    present[k] = sl;
+                    int a, p, s, known;
+                    if (!conf.TryGetValue(k, out known))   // 처음 보는 칸
+                    {
+                        p = Ghost(sl.B, sl.S); a = sl.B - p;
+                        Keep(next, k, a, p, sl.S); cur[k] = a;
+                        Show(view, r.Item.Id, sl.T, a, Math.Max(0, sl.S - p), SlotMark.None, sl);
+                        if (live && seen && a > 0) changes.Add(MakeChange(r.Item, sl.T, true, a, a, Math.Max(0, sl.S - p), detectedAt));
+                        continue;
+                    }
+                    int st, g;
+                    if (!stk.TryGetValue(k, out st)) { s = sl.S; p = Ghost(known, sl.S); a = known - p; }   // 예전 기록
+                    else { s = st; p = gh.TryGetValue(k, out g) ? g : 0; a = known; }
+                    start[k] = a;
+                    int inc = Math.Max(0, sl.B - a - p);
+                    a += inc;                        // 예약 수가 늘면 → 새 예약 (바로)
+                    if (sl.S < s) s = sl.S;          // 정원이 줄면 → 바로
+                    int a2, p2;
+                    Settle(a, p, s, sl.B, sl.S, out a2, out p2);
+                    if (sl.B == a + p && a2 == a)    // 줄어드는 변화 없음 → 그대로 반영
+                    {
+                        int cap = Math.Max(0, sl.S - p);
+                        Keep(next, k, a, p, sl.S); cur[k] = a;
+                        Show(view, r.Item.Id, sl.T, a, cap, SlotMark.None, sl);
+                        if (live && inc > 0) changes.Add(MakeChange(r.Item, sl.T, true, inc, a, cap, detectedAt));
+                        continue;
+                    }
+                    cur[k] = a2;
+                    var d = new Drop { K = k, T = sl.T, Sl = sl, Live = live, A = a, P = p, S = s, A2 = a2, P2 = p2, S2 = sl.S };
+                    if (!live)   // 오늘이 아니거나 지난 칸 — 알리지 않는다 · 화면에는 바로
+                    {
+                        Show(view, r.Item.Id, sl.T, a2, Math.Max(0, sl.S - p2), SlotMark.None, sl);
+                        if (string.CompareOrdinal(sl.T, nowKst) < 0) Keep(next, k, a2, p2, sl.S);
+                        else drops.Add(d);
+                        continue;
+                    }
+                    if (inc > 0) changes.Add(MakeChange(r.Item, sl.T, true, inc, a, Math.Max(0, s - p), detectedAt));
+                    drops.Add(d);
                 }
 
                 var todayKeys = new List<string>();
@@ -367,9 +427,15 @@ namespace YbmNaverAlert
                     string t = kv.Key.Substring(pre.Length);
                     if (!t.StartsWith(today, StringComparison.Ordinal) || string.CompareOrdinal(t, nowKst) < 0) continue;   // 나머지 사라진 칸은 기록에서 뺀다
                     todayKeys.Add(kv.Key);
-                    if (present.ContainsKey(kv.Key) || kv.Value <= 0) continue;
-                    if (string.CompareOrdinal(t, soon) <= 0) { next[kv.Key] = kv.Value; AddView(view, r.Item.Id, t, kv.Value, 0, SlotMark.Closed); continue; }
-                    drops.Add(new Drop { K = kv.Key, T = t, C = kv.Value, Gone = true });
+                    if (present.ContainsKey(kv.Key)) continue;
+                    int st, g;
+                    bool hasStock = stk.TryGetValue(kv.Key, out st);
+                    int a = kv.Value, p = hasStock && gh.TryGetValue(kv.Key, out g) ? g : 0;
+                    int? s = hasStock ? st : (int?)null;
+                    start[kv.Key] = a;
+                    if (a <= 0) continue;            // 실제 예약이 없던 칸이 사라짐 → 기록에서 뺀다
+                    if (string.CompareOrdinal(t, soon) <= 0) { Keep(next, kv.Key, a, p, s); Show(view, r.Item.Id, t, a, 0, SlotMark.Closed, null); continue; }
+                    drops.Add(new Drop { K = kv.Key, T = t, Live = true, Gone = true, A = a, P = p, S = s, A2 = 0 });
                 }
                 if (drops.Count == 0) continue;
 
@@ -377,41 +443,53 @@ namespace YbmNaverAlert
                 bool allGone = todayKeys.Count > 0;
                 foreach (var k in todayKeys)
                 {
-                    Slot p;
-                    bool here = present.TryGetValue(k, out p);
+                    bool here = present.ContainsKey(k);
                     if (here) allGone = false;
                     else if (string.CompareOrdinal(k.Substring(pre.Length), soon) <= 0) continue;
-                    before += conf[k];
-                    if (here) after += p.B;
+                    before += start[k];
+                    if (here) after += cur[k];
                 }
                 int hold = allGone || (before >= 2 && after == 0) ? WipeHoldMinutes : HoldMinutes;
                 foreach (var d in drops)
                 {
                     int from;
                     if (fresh || !since.TryGetValue(d.K, out from)) from = nowMin;
-                    if (nowMin - from >= hold)   // 그만큼 계속 줄어든 채 → 취소
+                    if (nowMin - from >= (d.Live ? hold : WipeHoldMinutes))   // 그만큼 계속 그대로 → 반영 (실제 예약이 줄었으면 '취소')
                     {
-                        changes.Add(MakeChange(r.Item, d.T, false, d.C - d.B, d.B, d.S, detectedAt));
-                        if (!d.Gone) next[d.K] = d.B;
+                        int cap = d.Gone ? 0 : Math.Max(0, d.S2 - d.P2);
+                        if (d.Live && d.A2 < d.A) changes.Add(MakeChange(r.Item, d.T, false, d.A - d.A2, d.A2, cap, detectedAt));
+                        if (d.Gone) continue;
+                        Keep(next, d.K, d.A2, d.P2, d.S2);
+                        if (d.Live) Show(view, r.Item.Id, d.T, d.A2, cap, SlotMark.None, d.Sl);
                         continue;
                     }
-                    next[d.K] = d.C;
+                    Keep(next, d.K, d.A, d.P, d.S);
                     next["~" + d.K] = from;
-                    AddView(view, r.Item.Id, d.T, d.C, d.S, SlotMark.Hold);
+                    if (d.Live) Show(view, r.Item.Id, d.T, d.A, d.Gone ? 0 : Math.Max(0, d.S.Value - d.P), d.A2 < d.A ? SlotMark.Hold : SlotMark.None, d.Sl);
                 }
             }
             return changes;
         }
 
-        static void AddView(Dictionary<string, List<Slot>> view, string id, string t, int b, int s, SlotMark m)
+        static void Keep(Dictionary<string, int> next, string k, int a, int p, int? s)
         {
-            if (view == null) return;
-            List<Slot> list;
-            if (!view.TryGetValue(id, out list)) view[id] = list = new List<Slot>();
-            list.Add(new Slot { T = t, B = b, S = s, Mark = m });
+            next[k] = a;
+            if (s.HasValue) next["^" + k] = s.Value;
+            if (p > 0) next["!" + k] = p;
         }
 
-        // 화면용 칸 목록: 확인 중인 예약·네이버가 먼저 닫은 예약을 다시 넣는다 (원본은 건드리지 않는다)
+        // 화면에 보일 값(실제 예약 수 · 실제 정원)이 네이버 값과 다르거나 표시할 것이 있으면 view 에 담는다
+        static void Show(Dictionary<string, List<Slot>> view, string id, string t, int a, int cap, SlotMark m, Slot sl)
+        {
+            if (view == null) return;
+            if (sl != null && m == SlotMark.None && a == sl.B && cap == sl.S) return;
+            List<Slot> list;
+            if (!view.TryGetValue(id, out list)) view[id] = list = new List<Slot>();
+            list.RemoveAll(x => x.T == t);
+            list.Add(new Slot { T = t, B = a, S = cap, Mark = m });
+        }
+
+        // 화면용 칸 목록: 실제 예약 수로 바꾸고, 확인 중인 예약·네이버가 먼저 닫은 예약을 다시 넣는다 (원본은 건드리지 않는다)
         public static List<Slot> WithView(List<Slot> slots, List<Slot> extra)
         {
             var list = slots.Select(x => x.Copy()).ToList();
@@ -419,7 +497,7 @@ namespace YbmNaverAlert
             foreach (var x in extra)
             {
                 var same = list.FirstOrDefault(y => y.T == x.T);
-                if (same != null) { same.B = x.B; same.Mark = x.Mark; }
+                if (same != null) { same.B = x.B; same.S = x.S; same.Mark = x.Mark; }
                 else list.Add(x.Copy());
             }
             list.Sort((a, b) => string.CompareOrdinal(a.T, b.T));

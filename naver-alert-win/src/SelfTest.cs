@@ -100,7 +100,7 @@ namespace YbmNaverAlert
             Dictionary<string, int> next0, nn;
             Dictionary<string, List<Slot>> vv;
             var ch0 = D(null, now, out next0, out vv, R(A, Sl("2026-10-15 15:00", 1)));
-            Ok(ch0.Count == 0 && next0[A.Id + "|2026-10-15 15:00"] == 1 && next0["@at"] == M0, "diff: 첫 실행은 기준선만");
+            Ok(ch0.Count == 0 && next0[A.Id + "|2026-10-15 15:00"] == 1 && next0["^" + A.Id + "|2026-10-15 15:00"] == 1 && next0["@at"] == M0, "diff: 첫 실행은 기준선만 (예약 수·정원)");
 
             var prev = new Dictionary<string, int>
             {
@@ -161,15 +161,26 @@ namespace YbmNaverAlert
             Run(ref snap, out vv, 50, 52, R(C, Sl("2026-10-15 19:00", 0)));
             Ok(!snap.ContainsKey(C.Id + "|2026-10-15 12:50"), "guard: 시작이 지나면 기록에서 뺌");
 
-            // 한 강사의 오늘 예약이 한꺼번에 전부 빠짐(벨라토익 사례) → 20분 기다림
-            var good = R(B, Sl("2026-10-15 14:00", 0, 3), Sl("2026-10-15 14:30", 1, 3), Sl("2026-10-15 15:00", 1, 2), Sl("2026-10-15 16:00", 1, 2), Sl("2026-10-15 17:00", 0));
-            var zero = R(B, Sl("2026-10-15 14:00", 0, 3), Sl("2026-10-15 14:30", 0, 3), Sl("2026-10-15 15:00", 0, 2), Sl("2026-10-15 16:00", 0, 2), Sl("2026-10-15 17:00", 0));
+            // 한 강사의 오늘 예약이 한꺼번에 전부 빠짐 → 20분 기다림
+            var good = R(B, Sl("2026-10-15 14:00", 0), Sl("2026-10-15 14:30", 1), Sl("2026-10-15 15:00", 1), Sl("2026-10-15 16:00", 1), Sl("2026-10-15 17:00", 0));
+            var zero = R(B, Sl("2026-10-15 14:00", 0), Sl("2026-10-15 14:30", 0), Sl("2026-10-15 15:00", 0), Sl("2026-10-15 16:00", 0), Sl("2026-10-15 17:00", 0));
             snap = null;
             Run(ref snap, out vv, -4, -2, good);
             e = Run(ref snap, out vv, 0, 18, zero);
             Ok(e.Count == 0 && vv[B.Id].Count == 3 && vv[B.Id].All(x => x.B == 1 && x.Mark == SlotMark.Hold), "wipe: 18분까지 알리지 않고 3건 그대로 표시");
             e = Run(ref snap, out vv, 20, 20, zero);
             Ok(e.Count == 3 && e.All(x => !x.Booked), "wipe: 20분 계속되면 취소 3건");
+            // 업체가 3건을 한꺼번에 취소(예약 수 그대로 · 정원만 +1) → 마찬가지로 20분
+            var raised = R(B, Sl("2026-10-15 14:00", 0), Sl("2026-10-15 14:30", 1, 2), Sl("2026-10-15 15:00", 1, 2), Sl("2026-10-15 16:00", 1, 2), Sl("2026-10-15 17:00", 0));
+            snap = null;
+            Run(ref snap, out vv, -4, -2, good);
+            e = Run(ref snap, out vv, 0, 18, raised);
+            Ok(e.Count == 0 && vv[B.Id].Count(x => x.Mark == SlotMark.Hold) == 3, "business wipe: 18분까지 '취소 확인 중'");
+            e = Run(ref snap, out vv, 20, 20, raised);
+            Ok(e.Count == 3 && e.All(x => !x.Booked && x.B == 0 && x.S == 1), "business wipe: 20분 뒤 취소 3건");
+            Ok(snap[B.Id + "|2026-10-15 14:30"] == 0 && snap["!" + B.Id + "|2026-10-15 14:30"] == 1 && snap["^" + B.Id + "|2026-10-15 14:30"] == 2, "business wipe: 유령으로 기록");
+            e = Run(ref snap, out vv, 22, 60, raised);
+            Ok(e.Count == 0 && Booking.WithView(raised.Slots, vv[B.Id]).Sum(x => x.B) == 0, "business wipe: 그 뒤로 예약으로 안 보임");
             foreach (var glitch in new[] { zero, R(B), R(B, Sl("2026-10-15 17:00", 0)) })
             {
                 snap = null;
@@ -186,13 +197,13 @@ namespace YbmNaverAlert
             var part = R(B, Sl("2026-10-15 14:30", 0), Sl("2026-10-15 15:00", 0), Sl("2026-10-15 16:00", 1));
             snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { B.Id + "|2026-10-15 14:30", 1 }, { B.Id + "|2026-10-15 15:00", 1 }, { B.Id + "|2026-10-15 16:00", 1 } };
             Ok(Run(ref snap, out vv, 0, 4, part).Count == 2, "hold: 3건 중 2건만 빠지면 4분 뒤 취소");
-            snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { A.Id + "|2026-10-15 16:00", 2 } };
+            snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { A.Id + "|2026-10-15 16:00", 2 }, { "^" + A.Id + "|2026-10-15 16:00", 3 } };
             e = Run(ref snap, out vv, 0, 0, R(A, Sl("2026-10-15 16:00", 1, 3)));
             e.AddRange(Run(ref snap, out vv, 2, 18, R(A, Sl("2026-10-15 16:00", 0, 3))));
             Ok(e.Count == 0 && snap["~" + A.Id + "|2026-10-15 16:00"] == M0, "wipe: 2명 → 1명 → 0명이면 처음 줄어든 때부터 20분");
             e = Run(ref snap, out vv, 20, 20, R(A, Sl("2026-10-15 16:00", 0, 3)));
             Ok(e.Count == 1 && e[0].Diff == 2 && e[0].S == 3, "wipe: 취소 한 번에 2명");
-            snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { A.Id + "|2026-10-15 16:00", 2 } };
+            snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { A.Id + "|2026-10-15 16:00", 2 }, { "^" + A.Id + "|2026-10-15 16:00", 3 } };
             e = Run(ref snap, out vv, 0, 4, R(A, Sl("2026-10-15 16:00", 1, 3)));
             Ok(e.Count == 1 && e[0].Diff == 1 && e[0].B == 1, "hold: 2명 → 1명은 4분 뒤 취소 1명");
 
@@ -206,18 +217,128 @@ namespace YbmNaverAlert
             e = D(snap, now, out nn, out vv, R(A, Sl("2026-10-15 15:00", 0), Sl("2026-10-15 16:00", 1)));
             Ok(e.Count == 0 && nn[A.Id + "|2026-10-15 16:00"] == 1, "legacy: 다시 나타나면 알림 없음");
             Ok(D(new Dictionary<string, int> { { A.Id + "|2026-10-15 15:00", 0 } }, now, out nn, out vv, R(C, Sl("2026-10-15 18:00", 1))).Count == 0, "diff: 처음 보는 강사의 예약은 기준선(알림 없음)");
+            snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { A.Id + "|2026-10-15 16:00", 1 }, { "~" + A.Id + "|2026-10-15 16:00", M0 - 2 }, { "^" + A.Id + "|2026-10-15 16:00", 2 }, { "!" + A.Id + "|2026-10-15 16:00", 1 } };
+            D(snap, now, out nn, out vv, new ItemResult { Item = A, Ok = false, Error = "x" });
+            Ok(nn.Count == snap.Count && snap.All(kv => nn[kv.Key] == (kv.Key == "@at" ? M0 : kv.Value)), "diff: 조회 실패 → 정원·유령 기록도 그대로");
+
+            // ── 유령(업체가 취소했는데 네이버가 아직 세는 예약)
+            int sa, sp;
+            Booking.Settle(1, 0, 1, 1, 2, out sa, out sp); Ok(sa == 0 && sp == 1, "settle: 예약 있는 칸 정원 +1 = 업체 취소 → 유령");
+            Booking.Settle(1, 0, 1, 0, 2, out sa, out sp); Ok(sa == 0 && sp == 0, "settle: 예약 -1 · 정원 +1 = 취소 한 건");
+            Booking.Settle(2, 0, 2, 1, 3, out sa, out sp); Ok(sa == 1 && sp == 0, "settle: 2명 중 예약 -1 · 정원 +1 = 취소 한 건");
+            Booking.Settle(1, 1, 2, 1, 2, out sa, out sp); Ok(sa == 0 && sp == 1, "settle: 유령이 있어도 예약 수 감소는 실제 예약부터");
+            Booking.Settle(0, 1, 2, 0, 2, out sa, out sp); Ok(sa == 0 && sp == 0, "settle: 유령만 있는 칸의 감소 = 유령 지움");
+            Booking.Settle(0, 0, 1, 0, 3, out sa, out sp); Ok(sa == 0 && sp == 0, "settle: 빈 칸 정원 증가 = 아무 일 없음");
+            Ok(Booking.Ghost(1, 3) == 1 && Booking.Ghost(1, 2) == 1 && Booking.Ghost(0, 3) == 0 && Booking.Ghost(2, 1) == 0 && Booking.Ghost(3, 2) == 1 && Booking.Ghost(1, 0) == 0, "ghost: 1을 넘는 정원만큼 추정");
+
+            // 신고된 경우(2026-12-16 벨라토익): 예전 기록(네이버 예약 수) → 조용히 0으로, 알림 없음
+            var bella = R(B, Sl("2026-10-15 14:00", 0, 3), Sl("2026-10-15 14:30", 1, 3), Sl("2026-10-15 15:00", 1, 2), Sl("2026-10-15 15:30", 0), Sl("2026-10-15 16:00", 1, 2), Sl("2026-10-15 16:30", 0), Sl("2026-10-16 14:00", 1), Sl("2026-10-16 14:30", 0, 3));
+            snap = new Dictionary<string, int> { { "@at", M0 - 2 } };
+            foreach (var x in bella.Slots) snap[B.Id + "|" + x.T] = x.B;
+            e = Run(ref snap, out vv, 0, 60, bella);
+            Ok(e.Count == 0, "upgrade: 예전 기록의 유령 → 1시간 동안 알림 없음");
+            Ok(snap[B.Id + "|2026-10-15 14:30"] == 0 && snap[B.Id + "|2026-10-15 15:00"] == 0 && snap[B.Id + "|2026-10-15 16:00"] == 0, "upgrade: 유령 칸은 0");
+            Ok(snap["!" + B.Id + "|2026-10-15 14:30"] == 1 && snap["^" + B.Id + "|2026-10-15 14:30"] == 3 && !snap.ContainsKey("!" + B.Id + "|2026-10-15 14:00"), "upgrade: 유령·정원 기록");
+            Ok(snap[B.Id + "|2026-10-16 14:00"] == 1 && !snap.Keys.Any(k => k[0] == '~'), "upgrade: 내일 실제 예약은 1 그대로");
+            var shownBella = Booking.WithView(bella.Slots, vv[B.Id]);
+            Ok(shownBella.Where(x => x.T.StartsWith("2026-10-15")).Sum(x => x.B) == 0, "upgrade: 카드에 오늘 0건");
+            var s1430 = shownBella.First(x => x.T == "2026-10-15 14:30");
+            Ok(s1430.B == 0 && s1430.S == 2 && s1430.Mark == SlotMark.None, "upgrade: 14:30 비어있음 · 실제로 2자리 열림");
+            e = D(null, now, out nn, out vv, bella);
+            Ok(e.Count == 0 && nn[B.Id + "|2026-10-15 14:30"] == 0 && nn[B.Id + "|2026-10-15 16:00"] == 0 && nn[B.Id + "|2026-10-16 14:00"] == 1, "first run: 유령은 0");
+            var bellaBase = nn;
+            e = D(bellaBase, Hm(2), out nn, out vv, R(B, bella.Slots.Select(x => x.T == "2026-10-15 14:00" ? Sl(x.T, 1, 3) : x).ToArray()));
+            Ok(e.Count == 1 && e[0].Booked && e[0].T == "2026-10-15 14:00" && e[0].Diff == 1 && e[0].B == 1 && e[0].S == 3, "정원 늘어난 빈 칸: 새 예약 알림");
+            e = D(bellaBase, Hm(2), out nn, out vv, R(B, bella.Slots.Select(x => x.T == "2026-10-15 14:30" ? Sl(x.T, 2, 3) : x).ToArray()));
+            Ok(e.Count == 1 && e[0].T == "2026-10-15 14:30" && e[0].Diff == 1 && e[0].B == 1 && e[0].S == 2, "유령 칸: 새 예약 알림 (2자리 중 1)");
+            Ok(nn[B.Id + "|2026-10-15 14:30"] == 1 && nn["!" + B.Id + "|2026-10-15 14:30"] == 1 && vv[B.Id].First(x => x.T == "2026-10-15 14:30").B == 1, "유령 칸: 실제 1 + 유령 1");
+
+            // 업체 취소(1/1 → 1/2) → 4분 뒤 취소, 그 뒤로 0
+            var biz = R(A, Sl("2026-10-15 15:00", 1, 2));
+            snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { A.Id + "|2026-10-15 15:00", 1 }, { "^" + A.Id + "|2026-10-15 15:00", 1 } };
+            e = Run(ref snap, out vv, 0, 2, biz);
+            Ok(e.Count == 0 && vv[A.Id][0].Mark == SlotMark.Hold && vv[A.Id][0].B == 1, "업체 취소: '취소 확인 중'");
+            e = Run(ref snap, out vv, 4, 4, biz);
+            Ok(e.Count == 1 && !e[0].Booked && e[0].Diff == 1 && e[0].B == 0 && e[0].S == 1, "업체 취소: 4분 뒤 취소");
+            Ok(snap[A.Id + "|2026-10-15 15:00"] == 0 && snap["!" + A.Id + "|2026-10-15 15:00"] == 1 && snap["^" + A.Id + "|2026-10-15 15:00"] == 2 && !snap.Keys.Any(k => k[0] == '~'), "업체 취소: 유령으로 기록");
+            var afterBiz = new Dictionary<string, int>(snap);
+            e = Run(ref snap, out vv, 6, 60, biz);
+            Ok(e.Count == 0 && Booking.WithView(biz.Slots, vv.ContainsKey(A.Id) ? vv[A.Id] : null)[0].B == 0, "업체 취소: 다시 예약으로 안 보임");
+            snap = new Dictionary<string, int>(afterBiz);
+            e = Run(ref snap, out vv, 6, 6, R(A, Sl("2026-10-15 15:00", 2, 2)));
+            Ok(e.Count == 1 && e[0].Booked && e[0].B == 1 && e[0].S == 1, "업체 취소 뒤 다른 학생 예약: 알림");
+            e = Run(ref snap, out vv, 8, 12, biz);
+            Ok(e.Count == 1 && !e[0].Booked && e[0].B == 0 && snap[A.Id + "|2026-10-15 15:00"] == 0 && snap["!" + A.Id + "|2026-10-15 15:00"] == 1, "그 학생이 취소: 실제 예약부터 취소로");
+            // 예약 수 -1 · 정원 +1 이 함께 = 취소 한 건
+            snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { A.Id + "|2026-10-15 15:00", 1 }, { "^" + A.Id + "|2026-10-15 15:00", 1 } };
+            e = Run(ref snap, out vv, 0, 4, R(A, Sl("2026-10-15 15:00", 0, 2)));
+            Ok(e.Count == 1 && e[0].Diff == 1 && snap[A.Id + "|2026-10-15 15:00"] == 0 && !snap.ContainsKey("!" + A.Id + "|2026-10-15 15:00"), "예약 -1 · 정원 +1: 취소 한 건, 유령 없음");
+            snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { A.Id + "|2026-10-15 15:00", 2 }, { "^" + A.Id + "|2026-10-15 15:00", 2 } };
+            e = Run(ref snap, out vv, 0, 4, R(A, Sl("2026-10-15 15:00", 1, 3)));
+            Ok(e.Count == 1 && e[0].Diff == 1 && snap[A.Id + "|2026-10-15 15:00"] == 1, "2명 중 예약 -1 · 정원 +1: 취소 한 건");
+            // 네이버가 나중에 유령을 예약 수에서 뺌(1/2 → 0/2) → 알림·표시 없음
+            snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { A.Id + "|2026-10-15 15:00", 0 }, { "^" + A.Id + "|2026-10-15 15:00", 2 }, { "!" + A.Id + "|2026-10-15 15:00", 1 } };
+            e = Run(ref snap, out vv, 0, 2, R(A, Sl("2026-10-15 15:00", 0, 2)));
+            Ok(e.Count == 0 && !(vv.ContainsKey(A.Id) && vv[A.Id].Any(x => x.Mark != SlotMark.None)), "유령 지움: '취소 확인 중' 없음");
+            e = Run(ref snap, out vv, 4, 30, R(A, Sl("2026-10-15 15:00", 0, 2)));
+            Ok(e.Count == 0 && snap[A.Id + "|2026-10-15 15:00"] == 0 && !snap.ContainsKey("!" + A.Id + "|2026-10-15 15:00") && !snap.Keys.Any(k => k[0] == '~'), "유령 지움: 4분 뒤 조용히 기록");
+            e = Run(ref snap, out vv, 32, 32, R(A, Sl("2026-10-15 15:00", 1, 2)));
+            Ok(e.Count == 1 && e[0].Booked, "유령 지움: 다음 예약은 알림");
+            // 유령 칸 예약 수가 잠깐 0이 됐다 돌아옴 → 유령 유지, 거짓 예약 없음
+            snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { A.Id + "|2026-10-15 15:00", 0 }, { "^" + A.Id + "|2026-10-15 15:00", 2 }, { "!" + A.Id + "|2026-10-15 15:00", 1 } };
+            e = Run(ref snap, out vv, 0, 2, R(A, Sl("2026-10-15 15:00", 0, 2)));
+            e.AddRange(Run(ref snap, out vv, 4, 10, R(A, Sl("2026-10-15 15:00", 1, 2))));
+            Ok(e.Count == 0 && snap[A.Id + "|2026-10-15 15:00"] == 0 && snap["!" + A.Id + "|2026-10-15 15:00"] == 1 && !snap.Keys.Any(k => k[0] == '~'), "유령 칸 잠깐 0: 거짓 예약 없음");
+            // 빈 칸 정원만 늘어남 → 바로 기록, 그 뒤 예약은 알림
+            snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { A.Id + "|2026-10-15 15:00", 0 }, { "^" + A.Id + "|2026-10-15 15:00", 1 } };
+            e = Run(ref snap, out vv, 0, 0, R(A, Sl("2026-10-15 15:00", 0, 2)));
+            Ok(e.Count == 0 && snap["^" + A.Id + "|2026-10-15 15:00"] == 2 && !snap.Keys.Any(k => k[0] == '~'), "빈 칸 정원 증가: 확인 중 없이 기록");
+            e = Run(ref snap, out vv, 2, 2, R(A, Sl("2026-10-15 15:00", 1, 2)));
+            Ok(e.Count == 1 && e[0].Booked && e[0].S == 2, "빈 칸 정원 증가 뒤 예약: 알림");
+            // 예약 있는 칸 정원이 늘었다 4분 안에 돌아옴 → 알림 없음
+            snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { A.Id + "|2026-10-15 15:00", 1 }, { "^" + A.Id + "|2026-10-15 15:00", 1 } };
+            e = Run(ref snap, out vv, 0, 2, biz);
+            e.AddRange(Run(ref snap, out vv, 4, 10, R(A, Sl("2026-10-15 15:00", 1, 1))));
+            Ok(e.Count == 0 && snap[A.Id + "|2026-10-15 15:00"] == 1 && !snap.Keys.Any(k => k[0] == '~'), "정원이 늘었다 돌아옴: 취소 아님");
+            // 유령 칸 정원을 줄임(1/3 → 1/1) → 그대로 0
+            snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { B.Id + "|2026-10-15 14:30", 0 }, { "^" + B.Id + "|2026-10-15 14:30", 3 }, { "!" + B.Id + "|2026-10-15 14:30", 1 } };
+            e = Run(ref snap, out vv, 0, 30, R(B, Sl("2026-10-15 14:30", 1, 1)));
+            Ok(e.Count == 0 && snap[B.Id + "|2026-10-15 14:30"] == 0 && snap["!" + B.Id + "|2026-10-15 14:30"] == 1 && snap["^" + B.Id + "|2026-10-15 14:30"] == 1, "유령 칸 정원 줄임: 그대로 0");
+            Ok(vv[B.Id][0].B == 0 && vv[B.Id][0].S == 0, "유령 칸 정원 줄임: 비어있음 · 열린 자리 없음");
+            // 한 번에 새 예약 + 업체 취소(1/1 → 2/2) → 예약은 바로, 취소는 4분 뒤
+            snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { A.Id + "|2026-10-15 15:00", 1 }, { "^" + A.Id + "|2026-10-15 15:00", 1 } };
+            e = Run(ref snap, out vv, 0, 0, R(A, Sl("2026-10-15 15:00", 2, 2)));
+            Ok(e.Count == 1 && e[0].Booked && vv[A.Id][0].B == 2 && vv[A.Id][0].Mark == SlotMark.Hold, "예약 + 업체 취소 함께: 예약은 바로, 취소는 확인 중");
+            e = Run(ref snap, out vv, 2, 4, R(A, Sl("2026-10-15 15:00", 2, 2)));
+            Ok(e.Count == 1 && !e[0].Booked && snap[A.Id + "|2026-10-15 15:00"] == 1 && snap["!" + A.Id + "|2026-10-15 15:00"] == 1, "예약 + 업체 취소 함께: 실제 1건 남음");
+            // 다른 날 칸: 알림 없이 화면엔 바로, 기록은 20분 뒤 · 잠깐 0이 돼도 유령 유지
+            snap = new Dictionary<string, int> { { "@at", M0 - 2 }, { A.Id + "|2026-10-16 15:00", 1 }, { "^" + A.Id + "|2026-10-16 15:00", 1 } };
+            e = Run(ref snap, out vv, 0, 0, R(A, Sl("2026-10-16 15:00", 1, 2)));
+            Ok(e.Count == 0 && vv[A.Id][0].B == 0 && vv[A.Id][0].Mark == SlotMark.None && snap[A.Id + "|2026-10-16 15:00"] == 1 && snap["~" + A.Id + "|2026-10-16 15:00"] == M0, "내일 업체 취소: 화면엔 바로 0, 기록은 나중에");
+            e = Run(ref snap, out vv, 2, 20, R(A, Sl("2026-10-16 15:00", 1, 2)));
+            Ok(e.Count == 0 && snap[A.Id + "|2026-10-16 15:00"] == 0 && snap["!" + A.Id + "|2026-10-16 15:00"] == 1 && !snap.Keys.Any(k => k[0] == '~'), "내일 업체 취소: 20분 뒤 유령으로 기록");
+            e = Run(ref snap, out vv, 22, 30, R(A, Sl("2026-10-16 15:00", 0, 2)));
+            e.AddRange(Run(ref snap, out vv, 32, 40, R(A, Sl("2026-10-16 15:00", 1, 2))));
+            Ok(e.Count == 0 && snap[A.Id + "|2026-10-16 15:00"] == 0 && snap["!" + A.Id + "|2026-10-16 15:00"] == 1, "내일 유령 칸 잠깐 0: 거짓 예약 없음");
+            // 자정: 내일 칸의 확인 중이던 변화가 오늘 칸이 되면 그때 알림
+            snap = new Dictionary<string, int> { { "@at", M0 + 716 }, { A.Id + "|2026-10-16 10:00", 1 }, { "^" + A.Id + "|2026-10-16 10:00", 1 } };
+            e = D(snap, "2026-10-15 23:58", out nn, out vv, R(A, Sl("2026-10-16 10:00", 0)));
+            e.AddRange(D(nn, "2026-10-16 00:00", out nn, out vv, R(A, Sl("2026-10-16 10:00", 0))));
+            Ok(e.Count == 0 && vv[A.Id][0].Mark == SlotMark.Hold, "자정: 오늘 칸이 되면 '취소 확인 중'");
+            e = D(nn, "2026-10-16 00:02", out nn, out vv, R(A, Sl("2026-10-16 10:00", 0)));
+            Ok(e.Count == 1 && !e[0].Booked, "자정: 4분 지켜본 뒤 취소");
 
             // 화면용 칸 합치기
-            var orig = new List<Slot> { Sl("2026-10-15 14:30", 0, 3), Sl("2026-10-15 17:00", 0) };
+            var orig = new List<Slot> { Sl("2026-10-15 14:30", 1, 3), Sl("2026-10-15 17:00", 0) };
             var shown = Booking.WithView(orig, new List<Slot>
             {
-                new Slot { T = "2026-10-15 14:30", B = 1, S = 3, Mark = SlotMark.Hold },
+                new Slot { T = "2026-10-15 14:30", B = 0, S = 2 },
                 new Slot { T = "2026-10-15 16:00", B = 1, Mark = SlotMark.Hold },
                 new Slot { T = "2026-10-15 13:30", B = 1, Mark = SlotMark.Closed },
             });
             Ok(string.Join(",", shown.Select(x => x.T.Substring(11))) == "13:30,14:30,16:00,17:00", "view: 합쳐서 시각순");
-            Ok(shown[1].B == 1 && shown[1].S == 3 && shown[1].Mark == SlotMark.Hold && shown[2].Mark == SlotMark.Hold && shown[0].Mark == SlotMark.Closed, "view: 확인 중·닫힌 칸 표시");
-            Ok(orig[0].B == 0 && orig[0].Mark == SlotMark.None && Booking.WithView(orig, null).Count == 2, "view: 원본은 그대로");
+            Ok(shown[1].B == 0 && shown[1].S == 2 && shown[1].Mark == SlotMark.None && shown[2].Mark == SlotMark.Hold && shown[0].Mark == SlotMark.Closed, "view: 실제 예약 수·자리, 확인 중·닫힌 칸 표시");
+            Ok(orig[0].B == 1 && orig[0].S == 3 && orig[0].Mark == SlotMark.None && Booking.WithView(orig, null).Count == 2, "view: 원본은 그대로");
 
             // ── 보안: 여는 주소·시험용 옵션 제한
             Ok(Ui.IsAllowedUrl(Booking.PageUrl("4139011", "2026-10-15")), "url: 네이버 예약 페이지 허용");
