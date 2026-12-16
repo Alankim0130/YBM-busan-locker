@@ -19,7 +19,7 @@ namespace YbmNaverAlert
         public static readonly Color Bg = Hex("#eaeef3"), Surface = Color.White, Surface2 = Hex("#f6f8fb"),
             Line = Hex("#e2e7ee"), LineStrong = Hex("#cfd7e1"), Ink = Hex("#19212e"), Ink2 = Hex("#586273"), Ink3 = Hex("#8b94a3"),
             Brand = Hex("#1d2531"), BrandDark = Hex("#0f1520"), GreenBg = Hex("#e3f3ec"), Green = Hex("#1d7a54"),
-            RedBg = Hex("#fbe3de"), Red = Hex("#b23a22");
+            RedBg = Hex("#fbe3de"), Red = Hex("#b23a22"), AmberBg = Hex("#fff3df"), Amber = Hex("#9a5b0a");
 
         static Color Hex(string h) { return ColorTranslator.FromHtml(h); }
 

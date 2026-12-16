@@ -175,14 +175,19 @@ namespace YbmNaverAlert
 
                 var prev = Store.LoadSnap();
                 var next = new Dictionary<string, int>();
-                var changes = Booking.Diff(prev, results, Kst.Stamp(Kst.Now), next, Kst.Now);   // 시각은 모두 한국 시각으로
+                var view = new Dictionary<string, List<Slot>>();
+                var changes = Booking.Diff(prev, results, Kst.Stamp(Kst.Now), next, Kst.Now, view);   // 시각은 모두 한국 시각으로
                 Store.SaveSnap(next);
-                if (prev == null) Store.Log("기준선 저장: " + next.Count + "칸");
+                if (prev == null) Store.Log("기준선 저장: " + (next.Count - 1) + "칸");
 
                 foreach (var r in results)
                 {
                     Latest[r.Item.Id] = r;
-                    if (r.Ok) LastGood[r.Item.Id] = r.Slots;
+                    List<Slot> extra;
+                    view.TryGetValue(r.Item.Id, out extra);
+                    if (extra != null && extra.Any(x => x.Mark == SlotMark.Hold))
+                        Store.Log("취소 확인 중: " + r.Item.Name + " " + string.Join(", ", extra.Where(x => x.Mark == SlotMark.Hold).Select(x => x.T.Substring(11) + " (" + x.B + "건)")));
+                    if (r.Ok) LastGood[r.Item.Id] = Booking.WithView(r.Slots, extra);
                     else Store.Log("조회 실패: " + r.Item.Name + " — " + r.Error);
                 }
                 CheckedAt = Kst.Now;

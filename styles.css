@@ -632,6 +632,7 @@ a.btn{display:inline-flex;align-items:center;justify-content:center;text-decorat
 .nb-slot .nb-n{font-size:12px;}
 .nb-slot.booked{background:#e3f3ec;color:#1d7a54;font-weight:700;}
 .nb-slot.past{opacity:.45;}
+.nb-slot.hold{background:#fff3df;color:#9a5b0a;}
 .nb-none,.nb-err{padding:16px 12px;font-size:12.5px;color:var(--ink-3);}
 .nb-err{color:#b23a22;}
 .nb-evlist{display:flex;flex-direction:column;gap:6px;}

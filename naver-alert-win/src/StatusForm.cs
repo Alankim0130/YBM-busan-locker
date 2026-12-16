@@ -370,11 +370,12 @@ namespace YbmNaverAlert
                 var r = new Rectangle(Ui.S(8), y + Ui.S(2), Width - Ui.S(16), RowH - Ui.S(4));
                 bool past = string.CompareOrdinal(s.T, now) < 0;
                 bool has = s.B > 0;
-                if (has) Ui.FillRound(g, r, Ui.S(7), past ? Ui.Surface2 : Ui.GreenBg);
-                Color ink = past ? Ui.Ink3 : (has ? Ui.Green : Ui.Ink2);
+                bool hold = s.Mark == SlotMark.Hold && !past;   // 예약이 줄어든 것으로 보여 지켜보는 중
+                if (has) Ui.FillRound(g, r, Ui.S(7), past ? Ui.Surface2 : hold ? Ui.AmberBg : Ui.GreenBg);
+                Color ink = past ? Ui.Ink3 : hold ? Ui.Amber : (has ? Ui.Green : Ui.Ink2);
                 Ui.Text(g, s.T.Substring(11, 5), has ? Ui.BodyBold : Ui.Body, ink, new Rectangle(r.X + Ui.S(8), r.Y, Ui.S(70), r.Height), Ui.LeftMid);
-                string st = has ? "예약 " + s.B + (s.S > 1 ? "/" + s.S : "") : "비어있음";
-                Ui.Text(g, st, has ? Ui.BodyBold : Ui.Small, has ? ink : Ui.Ink3, new Rectangle(r.Right - Ui.S(110), r.Y, Ui.S(102), r.Height), Ui.RightMid);
+                string st = has ? "예약 " + s.B + (s.S > 1 ? "/" + s.S : "") + (hold ? " · 취소 확인 중" : "") : "비어있음";
+                Ui.Text(g, st, has ? Ui.BodyBold : Ui.Small, has ? ink : Ui.Ink3, new Rectangle(r.X + Ui.S(60), r.Y, r.Width - Ui.S(68), r.Height), Ui.RightMid);
                 y += RowH;
             }
             if (error != null)

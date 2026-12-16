@@ -13,6 +13,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -34,7 +35,13 @@ namespace YbmNaverAlert
         public int B;      // 예약 수 (bookingCount)
         public int S;      // 정원 (stock)
         public bool Open;  // 판매일·영업일 여부
+        public SlotMark Mark;  // 화면 표시용 (아래 Booking.Diff 참고)
+        public Slot Copy() { return (Slot)MemberwiseClone(); }
     }
+
+    // Hold   = 예약이 줄어든 것으로 보여 지켜보는 중('취소 확인 중') — 화면에는 직전 예약 수를 그대로 둔다
+    // Closed = 시작이 가까워 네이버가 목록에서 먼저 뺀 칸 — 마지막으로 확인된 예약 수를 그대로 둔다
+    enum SlotMark { None, Hold, Closed }
 
     sealed class ItemResult
     {
@@ -280,74 +287,143 @@ namespace YbmNaverAlert
             return n >= 0 && n < 10000;
         }
 
-        // 사라진 칸을 취소로 보지 않는 '곧 시작할 칸' 범위 — 네이버는 시작이 가까운 칸을 예약이 있어도 먼저 닫는다
-        public const int VanishGuardMinutes = 60;
+        // 취소는 한 번 보고 바로 알리지 않는다 — 네이버가 잠깐 이상한 값을 주는 때가 있다
+        // (강사 일정을 고치는 동안 등: 예약이 0으로 보이거나 칸이 통째로 빠졌다가 돌아온다)
+        public const int HoldMinutes = 4;           // 예약 수가 줄거나 칸이 사라진 채 이만큼 계속되면 취소
+        public const int WipeHoldMinutes = 20;      // 한 강사의 오늘 예약이 한꺼번에 전부 빠지면 이만큼 기다린다
+        public const int VanishGuardMinutes = 60;   // 시작이 이만큼 안 남은 칸은 네이버가 예약이 있어도 먼저 닫는다
+        public const int GapMinutes = 10;           // 직전 확인이 이보다 오래전이면(꺼져 있다 켜짐) 확인 중이던 것도 다시 센다
+        const string AtKey = "@at";
+        static readonly DateTime Epoch = new DateTime(2000, 1, 1);
 
-        // 직전 기록(prev)과 비교해 변동 목록을 만들고, 다음 기록을 next 에 채운다. **오늘 칸만** 알린다.
+        sealed class Drop { public string K, T; public int C, B, S; public bool Gone; }
+
+        static string Base(string key) { return key.Length > 0 && (key[0] == '?' || key[0] == '~') ? key.Substring(1) : key; }
+
+        // 직전 기록(prev)과 비교해 변동 목록을 만들고, 다음 기록을 next 에 채운다. **오늘 칸만** 알린다. (사물함 웹 nbCompare 와 같은 규칙)
         //   - prev == null(첫 실행): 기준선만 저장, 알림 없음
         //   - 오늘이 아닌 칸 · 지나간 칸: 기록만 하고 알리지 않음
-        //   - 예약 수가 늘거나 줄면: 예약 / 취소
-        //   - 목록에 없던 칸이 예약된 채 나타나면: 예약 (예약을 더 받지 않는 시간대는 비어 있으면 목록에 안 나온다)
-        //   - 예약이 있던 칸이 목록에서 사라지면: 한 번 더 확인해서(2분 뒤) 그래도 없으면 취소
-        //     (기록에 "?" 를 붙여 한 번 보류 — 네이버가 잠깐 이상한 목록을 줘도 거짓 취소를 내지 않게)
-        //     시작까지 1시간이 안 남은 칸은 네이버가 먼저 닫을 수 있어 취소로 보지 않는다
-        //   - 조회 실패한 강사: 직전 값을 그대로 넘기고 비교하지 않음
-        public static List<Change> Diff(Dictionary<string, int> prev, IList<ItemResult> results, string nowKst, Dictionary<string, int> next, DateTime detectedAt)
+        //   - 예약 수가 늘면, 또는 목록에 없던 칸이 예약된 채 나타나면: 바로 '예약'
+        //   - 예약 수가 줄거나 예약 있던 칸이 목록에서 사라지면: 바로 알리지 않고 '확인 중'
+        //     HoldMinutes 넘게 계속 그대로일 때만 '취소'
+        //     한 강사의 오늘 예약 2건 이상이 한꺼번에 전부 0이 되거나 오늘 칸이 통째로 사라지면 WipeHoldMinutes 기다린다
+        //   - 시작 VanishGuardMinutes 안쪽 칸이 사라지면: 네이버가 먼저 닫은 것 · 알리지 않고 마지막 예약 수 유지
+        //   - 조회 실패한 강사: 직전 기록(확인 중 포함)을 그대로 넘기고 비교하지 않음
+        // 기록: "강사|시각" → 예약 수, "~강사|시각" → 줄어든 것을 처음 본 시각(분), "@at" → 마지막 확인 시각(분)
+        //       (예전 형식 "?강사|시각" → 예약 수 도 읽는다)
+        // view 에는 화면에 다시 넣을 칸(확인 중 · 네이버가 먼저 닫은 칸)을 강사별로 담는다 → WithView
+        public static List<Change> Diff(Dictionary<string, int> prev, IList<ItemResult> results, string nowKst, Dictionary<string, int> next, DateTime detectedAt, Dictionary<string, List<Slot>> view)
         {
             var changes = new List<Change>();
             string today = nowKst.Substring(0, 10);
-            string soon = Kst.Stamp(DateTime.ParseExact(nowKst, "yyyy-MM-dd HH:mm", Kst.Inv).AddMinutes(VanishGuardMinutes));
+            var nowT = DateTime.ParseExact(nowKst, "yyyy-MM-dd HH:mm", Kst.Inv);
+            string soon = Kst.Stamp(nowT.AddMinutes(VanishGuardMinutes));
+            int nowMin = (int)(nowT - Epoch).TotalMinutes;
+            int lastAt;
+            bool fresh = prev == null || !prev.TryGetValue(AtKey, out lastAt) || nowMin - lastAt > GapMinutes;
+            next[AtKey] = nowMin;
+
             foreach (var r in results)
             {
-                string prefix = r.Item.Id + "|";
-                string pendingPrefix = "?" + prefix;
+                string pre = r.Item.Id + "|";
+                var mine = new List<string>();
+                if (prev != null)
+                    foreach (var key in prev.Keys)
+                        if (Base(key).StartsWith(pre, StringComparison.Ordinal)) mine.Add(key);
                 if (!r.Ok)
                 {
-                    if (prev != null)
-                        foreach (var kv in prev)
-                            if (kv.Key.StartsWith(prefix, StringComparison.Ordinal) || kv.Key.StartsWith(pendingPrefix, StringComparison.Ordinal))
-                                next[kv.Key] = kv.Value;
+                    foreach (var key in mine) next[key] = prev[key];
                     continue;
                 }
 
-                bool seenBefore = false;
-                if (prev != null)
-                    foreach (var key in prev.Keys)
-                        if (key.StartsWith(prefix, StringComparison.Ordinal) || key.StartsWith(pendingPrefix, StringComparison.Ordinal)) { seenBefore = true; break; }
-
-                var present = new HashSet<string>();
+                var conf = new Dictionary<string, int>();    // 직전에 확정된 예약 수
+                var since = new Dictionary<string, int>();   // 확인 중이면 처음 줄어든 시각(분)
+                foreach (var key in mine)
+                {
+                    string k = Base(key);
+                    if (key[0] == '~') since[k] = prev[key];
+                    else if (key[0] != '?' || !prev.ContainsKey(k)) conf[k] = prev[key];
+                }
+                bool seen = mine.Count > 0;
+                var present = new Dictionary<string, Slot>();
+                var drops = new List<Drop>();
                 foreach (var s in r.Slots)
                 {
-                    string k = prefix + s.T;
-                    present.Add(k);
+                    string k = pre + s.T;
+                    int c;
+                    bool known = conf.TryGetValue(k, out c);
+                    bool live = prev != null && s.T.StartsWith(today, StringComparison.Ordinal) && string.CompareOrdinal(s.T, nowKst) >= 0;   // 오늘 · 아직 안 지난 칸만
+                    present[k] = s;
+                    if (live && known && s.B < c) { drops.Add(new Drop { K = k, T = s.T, C = c, B = s.B, S = s.S }); continue; }
                     next[k] = s.B;
-                    if (prev == null) continue;
-                    if (!s.T.StartsWith(today, StringComparison.Ordinal) || string.CompareOrdinal(s.T, nowKst) < 0) continue;   // 오늘 · 아직 안 지난 칸만
-                    int old;
-                    if (prev.TryGetValue(k, out old) || prev.TryGetValue("?" + k, out old))
-                    {
-                        if (old != s.B) changes.Add(MakeChange(r.Item, s.T, s.B > old, Math.Abs(s.B - old), s.B, s.S, detectedAt));
-                    }
-                    else if (seenBefore && s.B > 0)
-                    {
-                        changes.Add(MakeChange(r.Item, s.T, true, s.B, s.B, s.S, detectedAt));
-                    }
+                    if (!live) continue;
+                    if (!known) { if (seen && s.B > 0) changes.Add(MakeChange(r.Item, s.T, true, s.B, s.B, s.S, detectedAt)); }
+                    else if (s.B > c) changes.Add(MakeChange(r.Item, s.T, true, s.B - c, s.B, s.S, detectedAt));
                 }
 
-                if (prev == null) continue;
-                foreach (var kv in prev)
+                var todayKeys = new List<string>();
+                foreach (var kv in conf)
                 {
-                    bool pending = kv.Key.StartsWith(pendingPrefix, StringComparison.Ordinal);
-                    if (!pending && !kv.Key.StartsWith(prefix, StringComparison.Ordinal)) continue;
-                    string k = pending ? kv.Key.Substring(1) : kv.Key;
-                    if (present.Contains(k) || kv.Value <= 0) continue;
-                    string t = k.Substring(prefix.Length);
-                    if (!t.StartsWith(today, StringComparison.Ordinal) || string.CompareOrdinal(t, soon) <= 0) continue;   // 오늘 · 1시간 넘게 남은 칸만
-                    if (!pending) next["?" + k] = kv.Value;                                              // 처음 사라짐 → 보류
-                    else changes.Add(MakeChange(r.Item, t, false, kv.Value, 0, 0, detectedAt));          // 두 번 연속 없음 → 취소
+                    string t = kv.Key.Substring(pre.Length);
+                    if (!t.StartsWith(today, StringComparison.Ordinal) || string.CompareOrdinal(t, nowKst) < 0) continue;   // 나머지 사라진 칸은 기록에서 뺀다
+                    todayKeys.Add(kv.Key);
+                    if (present.ContainsKey(kv.Key) || kv.Value <= 0) continue;
+                    if (string.CompareOrdinal(t, soon) <= 0) { next[kv.Key] = kv.Value; AddView(view, r.Item.Id, t, kv.Value, 0, SlotMark.Closed); continue; }
+                    drops.Add(new Drop { K = kv.Key, T = t, C = kv.Value, Gone = true });
+                }
+                if (drops.Count == 0) continue;
+
+                int before = 0, after = 0;
+                bool allGone = todayKeys.Count > 0;
+                foreach (var k in todayKeys)
+                {
+                    Slot p;
+                    bool here = present.TryGetValue(k, out p);
+                    if (here) allGone = false;
+                    else if (string.CompareOrdinal(k.Substring(pre.Length), soon) <= 0) continue;
+                    before += conf[k];
+                    if (here) after += p.B;
+                }
+                int hold = allGone || (before >= 2 && after == 0) ? WipeHoldMinutes : HoldMinutes;
+                foreach (var d in drops)
+                {
+                    int from;
+                    if (fresh || !since.TryGetValue(d.K, out from)) from = nowMin;
+                    if (nowMin - from >= hold)   // 그만큼 계속 줄어든 채 → 취소
+                    {
+                        changes.Add(MakeChange(r.Item, d.T, false, d.C - d.B, d.B, d.S, detectedAt));
+                        if (!d.Gone) next[d.K] = d.B;
+                        continue;
+                    }
+                    next[d.K] = d.C;
+                    next["~" + d.K] = from;
+                    AddView(view, r.Item.Id, d.T, d.C, d.S, SlotMark.Hold);
                 }
             }
             return changes;
+        }
+
+        static void AddView(Dictionary<string, List<Slot>> view, string id, string t, int b, int s, SlotMark m)
+        {
+            if (view == null) return;
+            List<Slot> list;
+            if (!view.TryGetValue(id, out list)) view[id] = list = new List<Slot>();
+            list.Add(new Slot { T = t, B = b, S = s, Mark = m });
+        }
+
+        // 화면용 칸 목록: 확인 중인 예약·네이버가 먼저 닫은 예약을 다시 넣는다 (원본은 건드리지 않는다)
+        public static List<Slot> WithView(List<Slot> slots, List<Slot> extra)
+        {
+            var list = slots.Select(x => x.Copy()).ToList();
+            if (extra == null) return list;
+            foreach (var x in extra)
+            {
+                var same = list.FirstOrDefault(y => y.T == x.T);
+                if (same != null) { same.B = x.B; same.Mark = x.Mark; }
+                else list.Add(x.Copy());
+            }
+            list.Sort((a, b) => string.CompareOrdinal(a.T, b.T));
+            return list;
         }
 
         static Change MakeChange(Item it, string t, bool booked, int diff, int b, int s, DateTime at)

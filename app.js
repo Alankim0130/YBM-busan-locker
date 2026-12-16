@@ -1873,7 +1873,7 @@
 
   /* ---------- 네이버 예약 (강사 상담 현황 · 예약/취소 윈도우 알림) ---------- */
   // api/naver-booking 이 6개 강사 상담의 60일치 칸(시각·예약수·정원)을 돌려준다.
-  // 2분마다 다시 읽어 직전 값과 비교 → 늘면 '예약', 줄면 '취소' 알림.
+  // 2분마다 다시 읽어 직전 값과 비교 → 늘면 바로 '예약', 줄면 몇 분 지켜봐서 그대로일 때 '취소' 알림(아래 nbCompare).
   // 직전 값은 이 PC 브라우저(localStorage)에 저장 → 새로고침·재접속 사이 변동도 잡힌다.
   // 처음 보는 칸은 기준선으로만 저장(알림 없음). 강사별로 조회 실패 시 그 강사는 비교하지 않는다.
   var NB_POLL_MS = 120000, NB_SNAP = "nb_snap_v1", NB_EVTS = "nb_events_v1";
@@ -1917,49 +1917,102 @@
     });
   }
   // 오늘 칸만 알린다 (윈도우 프로그램 Booking.Diff 와 같은 규칙)
-  //  - 예약 수 증감 → 예약/취소, 목록에 없던 칸이 예약된 채 나타나면 → 예약
-  //  - 예약이 있던 칸이 목록에서 사라지면 → "?" 를 붙여 한 번 보류, 다음 확인에도 없으면 → 취소
-  //    (시작 1시간 안 남은 칸은 네이버가 먼저 닫을 수 있어 제외)
-  function nbDiff(data) {
-    var prev = nbGet(NB_SNAP, null);
-    var next = {}, events = [], now = nbNowKst(), today = now.slice(0, 10);
-    var soon = new Date(Date.now() + 9 * 3600000 + 60 * 60000).toISOString().slice(0, 16).replace("T", " ");
-    var at = new Date().toISOString();
-    function ev(it, t, booked, diff, b, s) { return { name: it.name, t: t, kind: booked ? "booked" : "canceled", diff: diff, b: b, s: s, at: at }; }
-    data.items.forEach(function (it) {
-      var prefix = it.id + "|", pprefix = "?" + prefix;
-      if (!it.ok) {   // 조회 실패한 강사는 직전 값(보류 포함)을 그대로 유지
-        if (prev) Object.keys(prev).forEach(function (k) { if (k.indexOf(prefix) === 0 || k.indexOf(pprefix) === 0) next[k] = prev[k]; });
-        return;
-      }
-      var seen = !!prev && Object.keys(prev).some(function (k) { return k.indexOf(prefix) === 0 || k.indexOf(pprefix) === 0; });
-      var present = {};
-      it.slots.forEach(function (sl) {
-        var k = prefix + sl.t;
-        present[k] = true;
-        next[k] = sl.b;
-        if (!prev || sl.t.slice(0, 10) !== today || sl.t < now) return;   // 오늘 · 아직 안 지난 칸만
-        var old = (k in prev) ? prev[k] : (("?" + k) in prev ? prev["?" + k] : undefined);
-        if (old !== undefined) { if (old !== sl.b) events.push(ev(it, sl.t, sl.b > old, Math.abs(sl.b - old), sl.b, sl.s)); }
-        else if (seen && sl.b > 0) events.push(ev(it, sl.t, true, sl.b, sl.b, sl.s));
+  //  - 예약 수가 늘면, 또는 목록에 없던 칸이 예약된 채 나타나면 → 바로 '예약'
+  //  - 예약 수가 줄거나 예약 있던 칸이 목록에서 사라지면 → 바로 알리지 않고 '취소 확인 중'
+  //    hold 분 넘게 계속 그대로일 때만 '취소' (네이버가 강사 일정을 고치는 동안 등 잠깐 0으로 보였다 돌아오는 때가 있다)
+  //  - 한 강사의 오늘 예약 2건 이상이 한꺼번에 전부 0이 되거나 오늘 칸이 통째로 사라지면 → wipeHold 분 기다린다
+  //  - 시작 guard 분 안쪽 칸이 사라지면 → 네이버가 먼저 닫은 것 · 알리지 않고 마지막 예약 수를 화면에 그대로 둔다
+  //  - 조회 실패한 강사 → 직전 기록(확인 중 포함)을 그대로 넘긴다
+  //  - 직전 확인이 gap 분보다 오래전이면(꺼져 있다 켜짐) 확인 중이던 것도 지금부터 다시 센다
+  // 기록(localStorage NB_SNAP): "강사|시각" → 예약 수, "~강사|시각" → 줄어든 것을 처음 본 시각(분), "@at" → 마지막 확인 시각(분)
+  //   (예전 형식 "?강사|시각" → 예약 수 도 읽는다)
+  var NB_RULE = { hold: 4, wipeHold: 20, guard: 60, gap: 10 };
+  function nbCompare(prev, items, now, nowMin) {
+    var R = NB_RULE, today = now.slice(0, 10);
+    var soon = new Date(Date.parse(now.replace(" ", "T") + ":00Z") + R.guard * 60000).toISOString().slice(0, 16).replace("T", " ");
+    var fresh = !prev || !(nowMin - prev["@at"] <= R.gap);
+    var next = { "@at": nowMin }, events = [], view = {};
+    function ev(name, t, booked, diff, b, s) { return { name: name, t: t, kind: booked ? "booked" : "canceled", diff: diff, b: b, s: s }; }
+    function mark(id, t, b, s, kind) { (view[id] = view[id] || {})[t] = { b: b, s: s, mark: kind }; }
+    function base(k) { var c = k.charAt(0); return c === "?" || c === "~" ? k.slice(1) : k; }
+    items.forEach(function (it) {
+      var pre = it.id + "|";
+      var mine = prev ? Object.keys(prev).filter(function (k) { return base(k).indexOf(pre) === 0; }) : [];
+      if (!it.ok) { mine.forEach(function (k) { next[k] = prev[k]; }); return; }
+      var conf = {}, since = {};
+      mine.forEach(function (k) {
+        var c = k.charAt(0), key = base(k);
+        if (c === "~") since[key] = prev[k];
+        else if (c !== "?" || !(key in prev)) conf[key] = prev[k];
       });
-      if (!prev) return;
-      Object.keys(prev).forEach(function (key) {
-        var pending = key.indexOf(pprefix) === 0;
-        if (!pending && key.indexOf(prefix) !== 0) return;
-        var k = pending ? key.slice(1) : key;
-        if (present[k] || !(prev[key] > 0)) return;
-        var t = k.slice(prefix.length);
-        if (t.slice(0, 10) !== today || t <= soon) return;   // 오늘 · 1시간 넘게 남은 칸만
-        if (!pending) next["?" + k] = prev[key];             // 처음 사라짐 → 보류
-        else events.push(ev(it, t, false, prev[key], 0, 0)); // 두 번 연속 없음 → 취소
+      var seen = mine.length > 0, present = {}, drops = [];
+      it.slots.forEach(function (sl) {
+        var k = pre + sl.t, c = conf[k];
+        var live = !!prev && sl.t.slice(0, 10) === today && sl.t >= now;   // 오늘 · 아직 안 지난 칸만
+        present[k] = sl;
+        if (live && c !== undefined && sl.b < c) { drops.push({ k: k, t: sl.t, c: c, b: sl.b, s: sl.s }); return; }
+        next[k] = sl.b;
+        if (!live) return;
+        if (c === undefined) { if (seen && sl.b > 0) events.push(ev(it.name, sl.t, true, sl.b, sl.b, sl.s)); }
+        else if (sl.b > c) events.push(ev(it.name, sl.t, true, sl.b - c, sl.b, sl.s));
+      });
+      var todayKeys = [];
+      Object.keys(conf).forEach(function (k) {
+        var t = k.slice(pre.length);
+        if (t.slice(0, 10) !== today || t < now) return;   // 오늘 · 아직 안 지난 칸만 (나머지 사라진 칸은 기록에서 뺀다)
+        todayKeys.push(k);
+        if (present[k] || !(conf[k] > 0)) return;
+        if (t <= soon) { next[k] = conf[k]; mark(it.id, t, conf[k], 0, "closed"); return; }
+        drops.push({ k: k, t: t, c: conf[k], b: 0, s: 0, gone: true });
+      });
+      if (!drops.length) return;
+      var before = 0, after = 0;
+      todayKeys.forEach(function (k) {
+        if (!present[k] && k.slice(pre.length) <= soon) return;
+        before += conf[k];
+        after += present[k] ? present[k].b : 0;
+      });
+      var allGone = todayKeys.length > 0 && todayKeys.every(function (k) { return !present[k]; });
+      var hold = allGone || (before >= 2 && after === 0) ? R.wipeHold : R.hold;
+      drops.forEach(function (d) {
+        var from = !fresh && since[d.k] !== undefined ? since[d.k] : nowMin;
+        if (nowMin - from >= hold) {   // 그만큼 계속 줄어든 채 → 취소
+          events.push(ev(it.name, d.t, false, d.c - d.b, d.b, d.s));
+          if (!d.gone) next[d.k] = d.b;
+          return;
+        }
+        next[d.k] = d.c;
+        next["~" + d.k] = from;
+        mark(it.id, d.t, d.c, d.s, "hold");
       });
     });
-    nbSet(NB_SNAP, next);
-    if (!events.length) return;
-    var log = events.concat(nbGet(NB_EVTS, [])).slice(0, 100);
-    nbSet(NB_EVTS, log);
-    nbNotify(events);
+    return { next: next, events: events, view: view };
+  }
+  // 확인 중인 예약·곧 시작해 네이버가 닫은 예약을 화면 자료에 다시 넣는다 (카드·예약 수·아침 명단이 같은 값을 쓴다)
+  function nbApplyView(data, view) {
+    data.items.forEach(function (it) {
+      var v = view[it.id];
+      if (!it.ok || !v) return;
+      var byT = {};
+      it.slots.forEach(function (sl) { byT[sl.t] = sl; });
+      Object.keys(v).forEach(function (t) {
+        var o = v[t], sl = byT[t];
+        if (sl) { sl.b = o.b; sl.mark = o.mark; }
+        else it.slots.push({ t: t, b: o.b, s: o.s, open: false, mark: o.mark });
+      });
+      it.slots.sort(function (a, b) { return a.t < b.t ? -1 : a.t > b.t ? 1 : 0; });
+    });
+    return data;
+  }
+  function nbDiff(data) {
+    var res = nbCompare(nbGet(NB_SNAP, null), data.items, nbNowKst(), Math.floor(Date.now() / 60000));
+    nbSet(NB_SNAP, res.next);
+    nbApplyView(data, res.view);
+    if (!res.events.length) return;
+    var at = new Date().toISOString();
+    res.events.forEach(function (e) { e.at = at; });
+    nbSet(NB_EVTS, res.events.concat(nbGet(NB_EVTS, [])).slice(0, 100));
+    nbNotify(res.events);
   }
   function nbNotify(events) {
     var lines = events.map(function (e) { return e.name + " " + nbWhen(e.t) + " " + (e.kind === "booked" ? "예약" : "취소") + (e.diff > 1 ? " " + e.diff + "건" : ""); });
@@ -2073,8 +2126,11 @@
       if (!slots.length) { html += '<div class="nb-none">예약 가능한 시간 없음</div></div>'; return; }
       html += '<div class="nb-slots">';
       slots.forEach(function (sl) {
-        var cls = "nb-slot" + (sl.b > 0 ? " booked" : "") + (sl.b >= sl.s && sl.s > 0 ? " full" : "") + (sl.t < now ? " past" : "");
-        html += '<div class="' + cls + '"><span class="nb-t">' + sl.t.slice(11, 16) + '</span><span class="nb-n">' + (sl.b > 0 ? "예약 " + sl.b + (sl.s > 1 ? "/" + sl.s : "") : "비어있음") + "</span></div>";
+        var hold = sl.mark === "hold";
+        var cls = "nb-slot" + (sl.b > 0 ? " booked" : "") + (sl.b >= sl.s && sl.s > 0 ? " full" : "") + (sl.t < now ? " past" : "") + (hold ? " hold" : "");
+        var tip = hold ? "네이버에서 예약이 줄어든 것으로 보여 몇 분 더 지켜보는 중 — 계속 그러면 취소로 알려드려요"
+          : sl.mark === "closed" ? "시작이 가까워 네이버가 예약을 마감한 칸 — 마지막으로 확인된 예약 수" : "";
+        html += '<div class="' + cls + '"' + (tip ? ' title="' + tip + '"' : "") + '><span class="nb-t">' + sl.t.slice(11, 16) + '</span><span class="nb-n">' + (sl.b > 0 ? "예약 " + sl.b + (sl.s > 1 ? "/" + sl.s : "") : "비어있음") + (hold ? " · 취소 확인 중" : "") + "</span></div>";
       });
       html += "</div></div>";
     });
